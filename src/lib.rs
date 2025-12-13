@@ -105,6 +105,7 @@ impl OpenQuote {
     }
 
     #[cfg(feature = "tokio")]
+    /// Create a new open quote
     pub async fn new_async(quote_name: &str) -> Result<Self, QuoteGenerationError> {
         let mut quote_path = PathBuf::from(CONFIGFS_TSM_PATH);
         quote_path.push(quote_name);
