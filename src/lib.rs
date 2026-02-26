@@ -31,10 +31,15 @@ use std::{
     io::{ErrorKind, Read, Write},
     num::ParseIntError,
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// The path of the configfs-tsm interface
 const CONFIGFS_TSM_PATH: &str = "/sys/kernel/config/tsm/report";
+
+/// Monotonic counter used to avoid quote directory name collisions in concurrent calls.
+static QUOTE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Create a quote with given input, using the input data as quote directory name
 pub fn create_quote(input: [u8; 64]) -> Result<Vec<u8>, QuoteGenerationError> {
@@ -157,10 +162,28 @@ impl OpenQuote {
 
 /// Derive a name for the quote directory from the input data by hashing and encoding as hex
 fn create_quote_name(input: &[u8]) -> String {
+    let nonce = create_quote_nonce();
+    create_quote_name_with_nonce(input, nonce)
+}
+
+/// Derive a quote directory name from input plus nonce to prevent concurrent name collisions.
+fn create_quote_name_with_nonce(input: &[u8], nonce: u128) -> String {
     let mut s = DefaultHasher::new();
     input.hash(&mut s);
+    nonce.hash(&mut s);
     let hash_bytes = s.finish().to_le_bytes();
     bytes_to_hex(&hash_bytes)
+}
+
+/// Builds a best-effort unique nonce using process-local monotonic counter and wall clock.
+fn create_quote_nonce() -> u128 {
+    let counter = QUOTE_COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+    let pid = std::process::id() as u128;
+    let time_nanos = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos(),
+        Err(_) => 0,
+    };
+    (time_nanos << 32) ^ (pid << 16) ^ counter
 }
 
 fn bytes_to_hex(input: &[u8]) -> String {
@@ -233,5 +256,25 @@ impl From<std::io::Error> for QuoteGenerationError {
 impl From<ParseIntError> for QuoteGenerationError {
     fn from(_: ParseIntError) -> QuoteGenerationError {
         QuoteGenerationError::ParseInt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create_quote_name_with_nonce, create_quote_nonce};
+
+    #[test]
+    fn quote_name_changes_with_nonce_for_same_input() {
+        let input = [0_u8; 64];
+        let first = create_quote_name_with_nonce(&input, 1);
+        let second = create_quote_name_with_nonce(&input, 2);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn quote_nonce_is_unique_across_calls() {
+        let first = create_quote_nonce();
+        let second = create_quote_nonce();
+        assert_ne!(first, second);
     }
 }
