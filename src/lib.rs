@@ -26,8 +26,7 @@
 use std::{
     error::Error,
     fmt::{self, Display},
-    fs::{create_dir, read_to_string, File},
-    hash::{DefaultHasher, Hash, Hasher},
+    fs::{create_dir, read_to_string, remove_dir, File},
     io::{ErrorKind, Read, Write},
     num::ParseIntError,
     path::PathBuf,
@@ -36,7 +35,19 @@ use std::{
 /// The path of the configfs-tsm interface
 const CONFIGFS_TSM_PATH: &str = "/sys/kernel/config/tsm/report";
 
+/// Upper bound on the number of bytes read from `outblob`.
+///
+/// `outblob` is a kernel-provided file whose length is not known in advance, so it is read
+/// incrementally. Reading it without a bound would let a driver (or, on a non-configfs mount point,
+/// any file placed there) drive this process into unbounded allocation. A TDX v4 quote is a little
+/// over 4 KiB and the largest quote formats in use are well under this limit.
+const MAX_QUOTE_SIZE: u64 = 64 * 1024;
+
 /// Create a quote with given input, using the input data as quote directory name
+///
+/// Note that this does not check which TEE platform generated the quote. Use
+/// [`create_quote_with_providers`] or [`create_tdx_quote`] when the platform matters, which is the
+/// case whenever the quote is going to be verified as a specific platform's attestation.
 pub fn create_quote(input: [u8; 64]) -> Result<Vec<u8>, QuoteGenerationError> {
     let quote_name = create_quote_name(&input);
     let mut quote = OpenQuote::new(&quote_name)?;
@@ -69,20 +80,36 @@ pub struct OpenQuote {
     /// What generation number we expect the quote to have when reading.
     /// This is used to detect conflicts when another process modifies the quote.
     expected_generation: u32,
+    /// Whether this instance created the configfs entry, as opposed to adopting one that already
+    /// existed. Only an entry we created is removed again on drop.
+    created_entry: bool,
 }
 
 impl OpenQuote {
     /// Create a new open quote
+    ///
+    /// `quote_name` becomes the name of a directory created directly under the configfs-tsm report
+    /// directory, so it must be a single path component: see [`validate_quote_name`]. Rejecting
+    /// anything else is what keeps a caller-supplied name from escaping the report directory - the
+    /// name reaches [`PathBuf::push`], which replaces the whole path when given an absolute path and
+    /// walks upwards when given `..`, so an unvalidated name would let the caller create a directory
+    /// and write files anywhere the process has permission to.
     pub fn new(quote_name: &str) -> Result<Self, QuoteGenerationError> {
+        validate_quote_name(quote_name)?;
+
         let mut quote_path = PathBuf::from(CONFIGFS_TSM_PATH);
         quote_path.push(quote_name);
 
+        let mut created_entry = true;
         if let Err(error) = create_dir(quote_path.clone()) {
             match error.kind() {
                 // If a quote with the same name has already been made, we ignore the error as we can still
-                // re-use the quote
-                ErrorKind::AlreadyExists => {}
+                // re-use the quote. Note that the entry may belong to another process that is in the middle
+                // of using it; the generation check in `read_output` is what detects that case, and the
+                // entry is left in place on drop because it is not ours to remove.
+                ErrorKind::AlreadyExists => created_entry = false,
                 ErrorKind::NotFound => return Err(QuoteGenerationError::CannotFindTsmDir),
+                ErrorKind::PermissionDenied => return Err(QuoteGenerationError::PermissionDenied),
                 _ => return Err(QuoteGenerationError::IO(error)),
             }
         }
@@ -90,6 +117,7 @@ impl OpenQuote {
         Ok(Self {
             path: quote_path,
             expected_generation: 0,
+            created_entry,
         })
     }
 
@@ -109,9 +137,17 @@ impl OpenQuote {
     pub fn read_output(&self) -> Result<Vec<u8>, QuoteGenerationError> {
         let mut outblob_path = self.path.clone();
         outblob_path.push("outblob");
-        let mut outblob_file = File::open(outblob_path)?;
+        let outblob_file = File::open(outblob_path)?;
         let mut output = Vec::new();
-        outblob_file.read_to_end(&mut output)?;
+        // Read at most `MAX_QUOTE_SIZE + 1` bytes so that an oversized `outblob` is reported as an
+        // error rather than silently truncated, and so that a file which never reaches EOF cannot
+        // exhaust memory.
+        outblob_file
+            .take(MAX_QUOTE_SIZE + 1)
+            .read_to_end(&mut output)?;
+        if output.len() as u64 > MAX_QUOTE_SIZE {
+            return Err(QuoteGenerationError::QuoteTooLarge(MAX_QUOTE_SIZE));
+        }
 
         let actual = self.read_generation()?;
         if self.expected_generation != actual {
@@ -149,18 +185,61 @@ impl OpenQuote {
     }
 
     /// Update the expected generation number
+    ///
+    /// The write that follows is expected to bump the kernel's generation counter by exactly one, so
+    /// the caller adds one to this value. A larger increment means another writer touched the same
+    /// entry, which `read_output` reports as [`QuoteGenerationError::Generation`].
     fn update_generation(&mut self) -> Result<(), QuoteGenerationError> {
         self.expected_generation = self.read_generation()?;
         Ok(())
     }
 }
 
-/// Derive a name for the quote directory from the input data by hashing and encoding as hex
+impl Drop for OpenQuote {
+    /// Removes the configfs entry this instance created.
+    ///
+    /// Without this, every quote leaves a directory behind under the report directory for the
+    /// lifetime of the machine. Entries that were already present when [`OpenQuote::new`] ran are
+    /// left alone: another process may still be using one, and removing it would destroy its input.
+    /// A failure here is deliberately ignored - there is nothing a `Drop` can report, and the entry
+    /// being left behind is not a correctness problem.
+    fn drop(&mut self) {
+        if self.created_entry {
+            let _ = remove_dir(&self.path);
+        }
+    }
+}
+
+/// Checks that a quote name can only name a directory directly inside the configfs-tsm report
+/// directory.
+///
+/// Accepts a non-empty name of at most 255 bytes (the kernel's `NAME_MAX`) made up of ASCII
+/// alphanumerics, `-` and `_`. That excludes `/`, `\`, `.`, `..`, NUL and every other byte that
+/// could be interpreted as a path separator or a traversal, and it excludes the empty name, which
+/// `PathBuf::push` would silently ignore.
+fn validate_quote_name(quote_name: &str) -> Result<(), QuoteGenerationError> {
+    if quote_name.is_empty() || quote_name.len() > 255 {
+        return Err(QuoteGenerationError::InvalidQuoteName);
+    }
+    if !quote_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(QuoteGenerationError::InvalidQuoteName);
+    }
+    Ok(())
+}
+
+/// Derive a name for the quote directory from the input data by encoding it as hex
+///
+/// The whole input is encoded rather than a hash of it, so that two different inputs can never share
+/// a directory. The previous implementation used `DefaultHasher`, whose 64-bit output made a
+/// collision - two callers writing different inputs into the same entry, and each reading back a
+/// quote over the other's input - reachable, and whose value is explicitly not stable across Rust
+/// releases. A 64-byte input encodes to 128 hex characters, which is within the kernel's 255-byte
+/// limit on a directory name.
 fn create_quote_name(input: &[u8]) -> String {
-    let mut s = DefaultHasher::new();
-    input.hash(&mut s);
-    let hash_bytes = s.finish().to_le_bytes();
-    bytes_to_hex(&hash_bytes)
+    bytes_to_hex(input)
 }
 
 fn bytes_to_hex(input: &[u8]) -> String {
@@ -190,6 +269,12 @@ pub enum QuoteGenerationError {
     BadProvider(String),
     CannotFindTsmDir,
     EmptyQuote,
+    /// The given quote name is not a single, safe path component.
+    InvalidQuoteName,
+    /// `outblob` contained more bytes than the given limit.
+    QuoteTooLarge(u64),
+    /// The process is not allowed to use the configfs-tsm interface.
+    PermissionDenied,
 }
 
 impl Display for QuoteGenerationError {
@@ -211,6 +296,16 @@ impl Display for QuoteGenerationError {
                 "Cannot find configfs-tsm directory - maybe your hardware does not support it",
             ),
             QuoteGenerationError::EmptyQuote => f.write_str("Empty quote. This could be an authorization issue with the quote generation socket."),
+            QuoteGenerationError::InvalidQuoteName => f.write_str(
+                "Invalid quote name - it must be a single path component of alphanumeric characters, '-' or '_'",
+            ),
+            QuoteGenerationError::QuoteTooLarge(limit) => f.write_str(&format!(
+                "Quote is larger than the maximum accepted size of {} bytes",
+                limit
+            )),
+            QuoteGenerationError::PermissionDenied => f.write_str(
+                "Permission denied when accessing the configfs-tsm directory - this interface usually requires root",
+            ),
         }
     }
 }
@@ -233,5 +328,47 @@ impl From<std::io::Error> for QuoteGenerationError {
 impl From<ParseIntError> for QuoteGenerationError {
     fn from(_: ParseIntError) -> QuoteGenerationError {
         QuoteGenerationError::ParseInt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create_quote_name, validate_quote_name};
+
+    #[test]
+    fn accepts_a_generated_quote_name() {
+        let name = create_quote_name(&[0u8; 64]);
+        assert_eq!(name.len(), 128);
+        assert!(validate_quote_name(&name).is_ok());
+    }
+
+    #[test]
+    fn distinct_inputs_give_distinct_names() {
+        let mut other = [0u8; 64];
+        other[63] = 1;
+        assert_ne!(create_quote_name(&[0u8; 64]), create_quote_name(&other));
+    }
+
+    #[test]
+    fn rejects_names_that_escape_the_report_directory() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../../etc",
+            "/etc/passwd",
+            "sub/dir",
+            "sub\\dir",
+            "with space",
+            "with\0nul",
+        ] {
+            assert!(
+                validate_quote_name(name).is_err(),
+                "expected {name:?} to be rejected"
+            );
+        }
+        // 255 bytes is the longest name the kernel accepts; one more must be rejected.
+        assert!(validate_quote_name(&"a".repeat(255)).is_ok());
+        assert!(validate_quote_name(&"a".repeat(256)).is_err());
     }
 }
